@@ -502,6 +502,15 @@ func (p *pdfInterpreter) pdfFontCodeToGID(font pdfFontInfo, dict types.Dict) map
 			}
 		}
 		if glyph := sfnt.GlyphIndex(value); glyph != 0 {
+			// ToUnicode 的 Unicode 值命中 cmap 并不代表是同一字形：单字节截断
+			// 字符码的 PDF 用 format 0 恒等 cmap（码 N → GID N），而码 0x30-0x3A
+			// 区段恰好又通向别的汉字。若原始字节码查 cmap 给出不同字形，用
+			// PDF /Widths 宽度裁决：文字码的宽度和哪个字形的 hmtx 一致就取哪个。
+			if raw := sfnt.GlyphIndex(rune(code)); raw != 0 && raw != glyph {
+				if g, ok := p.arbitrateCmapAmbiguity(font, code, glyph, raw); ok {
+					glyph = g
+				}
+			}
 			result[uint32(code)] = glyph
 			continue
 		}
@@ -514,6 +523,37 @@ func (p *pdfInterpreter) pdfFontCodeToGID(font pdfFontInfo, dict types.Dict) map
 		}
 	}
 	return result
+}
+
+// arbitrateCmapAmbiguity 在 ToUnicode 值与原始字节码查 cmap 得出不同字形时，
+// 用 PDF /Widths 声明的宽度裁决哪一个才是 PDF 实际布局用的字形。宽度与该文字
+// 码换算值（半角 500、全角 1000 等）相符的字形胜出；无法裁决时保持原行为。
+func (p *pdfInterpreter) arbitrateCmapAmbiguity(font pdfFontInfo, code int, unicodeGlyph, rawGlyph uint16) (uint16, bool) {
+	if font.sfnt == nil || font.sfnt.Head == nil {
+		return unicodeGlyph, false
+	}
+	declared, ok := font.widths[code]
+	if !ok || declared <= 0 {
+		return unicodeGlyph, false
+	}
+	upm := float64(font.sfnt.Head.UnitsPerEm)
+	if upm <= 0 {
+		return unicodeGlyph, false
+	}
+	glyphWidth := func(gid uint16) float64 {
+		if font.sfnt.Hmtx == nil {
+			return -1
+		}
+		return float64(font.sfnt.GlyphAdvance(gid)) / upm * 1000
+	}
+	const tolerance = 50.0
+	unicodeWidth, rawWidth := glyphWidth(unicodeGlyph), glyphWidth(rawGlyph)
+	unicodeMatch := unicodeWidth >= 0 && math.Abs(unicodeWidth-declared) <= tolerance
+	rawMatch := rawWidth >= 0 && math.Abs(rawWidth-declared) <= tolerance
+	if rawMatch && !unicodeMatch {
+		return rawGlyph, true
+	}
+	return unicodeGlyph, false
 }
 
 // pdfFontGlyphWidths 返回字体自身 cmap 给出的逐字符宽度，换算到与 PDF
